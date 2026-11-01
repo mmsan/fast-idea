@@ -87,7 +87,7 @@ final class BridgeAuthentication implements AutoCloseable {
         Path descriptorPath = localPath(Path.of(localAppData, "FastGoTo", "BrowserBridge", "Native",
                 "bridge-host-v2.json").toString());
         JsonObject descriptor;
-        Pointer file = openFile(api, descriptorPath, 0x80000000, 1, 0x40200000);
+        Pointer file = openFile(api, descriptorPath, 0x80000000, 5, 0x40200000);
         try {
             requireOrdinaryFile(api, file);
             long[] size = new long[1];

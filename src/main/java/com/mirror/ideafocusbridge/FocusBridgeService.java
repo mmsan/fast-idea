@@ -185,9 +185,15 @@ public final class FocusBridgeService implements Disposable {
         }, delay, TimeUnit.MILLISECONDS);
     }
 
+    /** Recovers a closed transport even if its close callback has not arrived. */
     private void heartbeat() {
         WebSocket ws = socket;
-        if (ws == null || ws.isOutputClosed()) return;
+        if (ws == null) return;
+        if (ws.isOutputClosed() || ws.isInputClosed()) {
+            SocketListener current = connection;
+            if (current != null && current.webSocket == ws) current.fail("socket closed; reconnecting");
+            return;
+        }
         long now = System.currentTimeMillis();
         if (lastPongMillis > 0 && now - lastPongMillis > 6_000) {
             SocketListener current = connection;
