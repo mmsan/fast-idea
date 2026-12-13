@@ -4,9 +4,16 @@
     <vendor>Mirror</vendor>
     <description><![CDATA[
         <p>Connect your editor to FastGoTo to open files, jump to code, find text, work with selections, and insert text from FastGoTo.</p>
-        <p>This plugin is free and requires the FastGoTo desktop application and its local connection service. FastGoTo offers free features and an optional VIP subscription.</p>
-        <p>The plugin connects to your local computer by default. Configure the connection and text sharing under Settings | Tools | Fast Idea Bridge. Text sharing is enabled by default and can be disabled while retaining file, caret, and selection-range information.</p>
+        <p>This plugin is free and requires FastGoTo 1.0.0 or later on Windows with its matching FastJS runtime. FastGoTo offers free features and an optional VIP subscription.</p>
+        <p>FastGoTo authorizes the local connection automatically. Configure text sharing under Settings | Tools | Fast Idea Bridge. Text sharing is enabled by default and can be disabled while retaining file, caret, and selection-range information.</p>
     ]]></description>
+    <change-notes><![CDATA[
+        <ul>
+            <li>With a matching FastJS runtime, newly opened or reopened projects can enter full screen automatically, and FastGoTo can identify the current editor window after reopening a project.</li>
+            <li>Retains support for IntelliJ IDEA 2024.1.</li>
+            <li>Uses the authenticated local connection supported by FastGoTo 1.0.0 and later on Windows. Update FastGoTo before upgrading from an older installation.</li>
+        </ul>
+    ]]></change-notes>
 
     <depends>com.intellij.modules.platform</depends>
 

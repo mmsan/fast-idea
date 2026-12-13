@@ -9,6 +9,7 @@ import com.intellij.openapi.editor.event.CaretEvent;
 import com.intellij.openapi.editor.event.CaretListener;
 import com.intellij.openapi.editor.event.DocumentEvent;
 import com.intellij.openapi.editor.event.DocumentListener;
+import com.intellij.openapi.project.Project;
 
 import java.awt.*;
 import java.awt.event.AWTEventListener;
@@ -24,6 +25,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -35,6 +37,7 @@ public final class FocusBridgeService implements Disposable {
     private static final long SLOW_RECONNECT_DELAY_MS = TimeUnit.SECONDS.toMillis(6);
     private static final long CONNECTION_LOG_INTERVAL_MS = TimeUnit.MINUTES.toMillis(1);
     private static final long STARTUP_FULLSCREEN_WINDOW_MS = TimeUnit.SECONDS.toMillis(8);
+    private static final long PROJECT_OPENING_SEND_DELAY_MS = 50;
     private final Gson gson = new Gson();
     private final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "fast-idea-bridge"); t.setDaemon(true); return t;
@@ -47,6 +50,10 @@ public final class FocusBridgeService implements Disposable {
     private final AtomicLong sequence = new AtomicLong();
     private final AtomicInteger connectionFailures = new AtomicInteger();
     private final AtomicBoolean startupFullscreenHandshakeSent = new AtomicBoolean();
+    // Accessed on the EDT, like the project lifecycle callbacks and hello payload.
+    private final Map<Project, Long> pendingProjectOpenings = new WeakHashMap<>();
+    private WebSocket announcedSocket;
+    private boolean projectOpeningSendScheduled;
     private final Map<String, ConnectionLogState> connectionLogStates = new ConcurrentHashMap<>();
     private final LocalPluginUpdateChecker localPluginUpdateChecker = new LocalPluginUpdateChecker();
     private final String instanceId = UUID.randomUUID().toString();
@@ -112,6 +119,43 @@ public final class FocusBridgeService implements Disposable {
         SocketListener old = connection;
         if (old != null) old.close();
         if (FocusBridgeSettings.getInstance().data().autoConnect) connect();
+    }
+
+    /** Offers auto-fullscreen once for the newly opened project, including across startup authentication. */
+    void projectOpened(Project project) {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            long now = System.currentTimeMillis();
+            if (project.isDisposed() || executor.isShutdown()) return;
+            pendingProjectOpenings.put(project, now + STARTUP_FULLSCREEN_WINDOW_MS);
+            sendProjectOpenings(now);
+        });
+    }
+
+    /** Sends fresh project openings only after this socket's hello has been queued. */
+    private void sendProjectOpenings(long now) {
+        WebSocket ws = announcedSocket;
+        pendingProjectOpenings.entrySet().removeIf(opening -> {
+            Project project = opening.getKey();
+            return project == null || project.isDisposed() || opening.getValue() <= now;
+        });
+        SocketListener current = connection;
+        if (pendingProjectOpenings.isEmpty() || ws == null || socket != ws || current == null || current.webSocket != ws) return;
+        // Leave the bounded transport queue available for editor state and command responses.
+        if (current.pendingMessages.get() == 0) {
+            var openings = pendingProjectOpenings.entrySet().iterator();
+            if (openings.hasNext()) {
+                var opening = openings.next();
+                if (sendTo(ws, "project.opened", Map.of("project", BridgeCommands.projectIdentity(opening.getKey()),
+                        "startupFullScreenUntil", opening.getValue()), null)) openings.remove();
+            }
+        }
+        if (!pendingProjectOpenings.isEmpty() && !projectOpeningSendScheduled && !executor.isShutdown()) {
+            projectOpeningSendScheduled = true;
+            executor.schedule(() -> ApplicationManager.getApplication().invokeLater(() -> {
+                projectOpeningSendScheduled = false;
+                if (!executor.isShutdown()) sendProjectOpenings(System.currentTimeMillis());
+            }), PROJECT_OPENING_SEND_DELAY_MS, TimeUnit.MILLISECONDS);
+        }
     }
 
     /** Acquires Windows admission in the background before opening the authenticated local socket. */
@@ -234,16 +278,20 @@ public final class FocusBridgeService implements Disposable {
     }
 
     void send(String type, Object payload, String replyTo) {
-        WebSocket ws = socket;
-        if (ws == null || ws.isOutputClosed()) return;
+        sendTo(socket, type, payload, replyTo);
+    }
+
+    /** Queues an application message for the specified authenticated connection only. */
+    private boolean sendTo(WebSocket ws, String type, Object payload, String replyTo) {
+        SocketListener current = connection;
+        if (ws == null || socket != ws || ws.isOutputClosed() || current == null || current.webSocket != ws) return false;
         Map<String, Object> message = new LinkedHashMap<>();
         message.put("version", 1); message.put("id", UUID.randomUUID().toString());
         if (replyTo != null) message.put("replyTo", replyTo);
         message.put("type", type); message.put("timestamp", System.currentTimeMillis());
         message.put("sequence", sequence.incrementAndGet()); message.put("payload", payload);
         message.put("source", BridgeCommands.source(instanceId, connectionId, payload));
-        SocketListener current = connection;
-        if (current != null && current.webSocket == ws) current.sendApplication(message);
+        return current.sendApplication(message);
     }
 
     private final class SocketListener implements WebSocket.Listener {
@@ -315,7 +363,9 @@ public final class FocusBridgeService implements Disposable {
                 if (firstBridgeHandshake) {
                     identity.put("startupFullScreenUntil", System.currentTimeMillis() + STARTUP_FULLSCREEN_WINDOW_MS);
                 }
-                send("bridge.hello", identity, null);
+                if (!sendTo(webSocket, "bridge.hello", identity, null)) return;
+                announcedSocket = webSocket;
+                sendProjectOpenings(System.currentTimeMillis());
                 scheduleSnapshot("editor.state", 0);
                 scheduleStatus(0);
             });
@@ -332,12 +382,12 @@ public final class FocusBridgeService implements Disposable {
         }
 
         /** Bounds queued application work before serializing it outside the EDT. */
-        private void sendApplication(Map<String, Object> message) {
-            if (!authenticated || closed.get()) return;
+        private boolean sendApplication(Map<String, Object> message) {
+            if (!authenticated || closed.get()) return false;
             if (pendingMessages.incrementAndGet() > MAX_PENDING_MESSAGES) {
                 pendingMessages.decrementAndGet();
                 fail("bridge send queue exceeded");
-                return;
+                return false;
             }
             try {
                 executor.execute(() -> {
@@ -348,9 +398,11 @@ public final class FocusBridgeService implements Disposable {
                         fail("bridge message send rejected");
                     }
                 });
+                return true;
             } catch (RejectedExecutionException error) {
                 pendingMessages.decrementAndGet();
                 close();
+                return false;
             }
         }
 

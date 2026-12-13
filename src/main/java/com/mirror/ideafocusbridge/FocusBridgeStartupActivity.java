@@ -6,6 +6,8 @@ import org.jetbrains.annotations.NotNull;
 
 public final class FocusBridgeStartupActivity implements StartupActivity.DumbAware {
     @Override public void runActivity(@NotNull Project project) {
-        FocusBridgeService.getInstance().start();
+        FocusBridgeService bridge = FocusBridgeService.getInstance();
+        bridge.start();
+        bridge.projectOpened(project);
     }
 }

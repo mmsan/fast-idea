@@ -66,6 +66,18 @@ publish-marketplace.cmd -Resume -ConfirmSubmitted JetBrains
 
 仓库不在同级目录时可传 `-VisualStudioRoot` 和 `-VSCodeRoot`. IDEA 构建沿用 `build-plugin.ps1` 的 JDK/Gradle 配置, 并将 `HTTPS_PROXY` 的代理主机和端口传给 Gradle.
 
+## 单独发布 IDEA
+
+先用项目构建和 Plugin Verifier 检查 IDEA 的安装 ZIP。首次配置或需要更新令牌时，从 [JetBrains Marketplace My Tokens](https://plugins.jetbrains.com/author/me/tokens) 生成发布令牌，再在本机终端的隐藏输入提示中粘贴。只保存 JetBrains 凭据，已有的 Microsoft 凭据会保留。
+
+```bat
+publish-marketplace.cmd -ConfigureCredentials -JetBrainsOnly
+publish-marketplace.cmd -JetBrainsOnly -IdeaPackage "<已验证的 IDEA ZIP 路径>" -Plan
+publish-marketplace.cmd -JetBrainsOnly -IdeaPackage "<已验证的 IDEA ZIP 路径>"
+```
+
+单独发布会从 ZIP 读取插件 ID 和版本，向 JetBrains Marketplace 的 Stable 渠道提交。提交记录在 `.marketplace-release/jetbrains-<版本>.json`。遇到结果不明确的 `Uploading` 状态，先到 Marketplace 核实该版本是否已收到。确认未收到后，将该记录移出原位置，再用同一个 ZIP 重试。
+
 ## 官方接口
 
 - [JetBrains plugin upload API](https://plugins.jetbrains.com/docs/marketplace/plugin-upload.html)

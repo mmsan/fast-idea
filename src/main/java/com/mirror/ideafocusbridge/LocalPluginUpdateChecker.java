@@ -1,8 +1,8 @@
 package com.mirror.ideafocusbridge;
 
-import com.intellij.ide.plugins.IdeaPluginDescriptor;
 import com.intellij.ide.plugins.PluginNode;
 import com.intellij.ide.plugins.PluginManagerCore;
+import com.intellij.ide.plugins.cl.PluginAwareClassLoader;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ex.ApplicationManagerEx;
 import com.intellij.openapi.extensions.PluginId;
@@ -106,9 +106,11 @@ final class LocalPluginUpdateChecker {
     }
 
     private void triggerUpdateIfNewer(String availableVersion, URI downloadUri, URI repository) {
-        IdeaPluginDescriptor installed = PluginManagerCore.getPlugin(PluginId.getId(PLUGIN_ID));
-        if (installed == null || availableVersion == null || availableVersion.isBlank()) return;
-        if (VersionComparatorUtil.compare(availableVersion, installed.getVersion()) <= 0) {
+        if (availableVersion == null || availableVersion.isBlank()) return;
+        if (!(LocalPluginUpdateChecker.class.getClassLoader() instanceof PluginAwareClassLoader loader)) return;
+        String installedVersion = loader.getPluginDescriptor().getVersion();
+        if (installedVersion == null || installedVersion.isBlank()) return;
+        if (VersionComparatorUtil.compare(availableVersion, installedVersion) <= 0) {
             triggeredVersion = null;
             lastTriggerMillis = 0;
             return;
@@ -119,7 +121,7 @@ final class LocalPluginUpdateChecker {
         if (availableVersion.equals(triggeredVersion) && now - lastTriggerMillis < 10_000) return;
         triggeredVersion = availableVersion;
         lastTriggerMillis = now;
-        BridgeLog.info("local plugin update found; installed=" + installed.getVersion()
+        BridgeLog.info("local plugin update found; installed=" + installedVersion
                 + "; available=" + availableVersion);
         if (!installing.compareAndSet(false, true)) return;
         try {

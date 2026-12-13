@@ -262,6 +262,8 @@ final class FocusSnapshotCollector {
         Map<String, Object> value = new LinkedHashMap<>();
         value.put("ownsFocus", ownsFocus);
         value.put("editable", !editor.isViewer() && editor.getDocument().isWritable());
+        String windowHandle = BridgeCommands.nativeWindowHandle(SwingUtilities.getWindowAncestor(editor.getContentComponent()));
+        if (windowHandle != null) value.put("windowHandle", windowHandle);
         Project project = editor.getProject();
         if (project != null) {
             String basePath = Objects.toString(project.getBasePath(), "");

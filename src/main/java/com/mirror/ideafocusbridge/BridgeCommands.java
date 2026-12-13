@@ -7,7 +7,6 @@ import com.intellij.openapi.actionSystem.ActionManager;
 import com.intellij.openapi.actionSystem.ActionPlaces;
 import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.actionSystem.AnAction;
-import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.IdeActions;
 import com.intellij.openapi.actionSystem.ex.ActionUtil;
 import com.intellij.openapi.application.ApplicationManager;
@@ -36,6 +35,7 @@ import com.intellij.openapi.wm.WindowManager;
 import com.intellij.openapi.wm.IdeFrame;
 import com.intellij.util.concurrency.AppExecutorUtil;
 import com.sun.jna.Native;
+import com.sun.jna.Platform;
 import com.sun.jna.Pointer;
 
 import javax.swing.SwingUtilities;
@@ -83,40 +83,46 @@ final class BridgeCommands {
         if (activeEditor instanceof Map<?, ?> editor) {
             payload.put("activeProject", editor.get("project"));
         }
-        payload.put("capabilities", List.of("state", "getInputable", "isEditorFocused", "getContext", "getObjectInfo", "getSelectedText", "getCurrentLineContent", "navigate", "select", "find", "deleteSelection", "input", "beginInputUndo", "undoInput", "requestFocus", "fullScreen", "isFullScreen", "listProjects", "copyResourcePath", "pythonPackages", "ctrlW", "ctrlShiftW", "shiftHome", "home", "end", "direction", "inputTop", "shiftDown", "shiftUp", "moveUpIfLastLine", "executeIdeCommand"));
+        payload.put("capabilities", List.of("state", "getInputable", "isEditorFocused", "getContext", "getObjectInfo", "getSelectedText", "getCurrentLineContent", "navigate", "select", "find", "deleteSelection", "input", "beginInputUndo", "undoInput", "requestFocus", "fullScreen", "isFullScreen", "projectOpenedFullScreen", "listProjects", "copyResourcePath", "pythonPackages", "ctrlW", "ctrlShiftW", "shiftHome", "home", "end", "direction", "inputTop", "shiftDown", "shiftUp", "moveUpIfLastLine", "executeIdeCommand"));
         return payload;
     }
 
     private static Map<String, Object> nativeWindows() {
         Map<String, Object> result = new LinkedHashMap<>();
-        if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("windows")) {
+        if (!Platform.isWindows()) {
             return result;
         }
         Window active = KeyboardFocusManager.getCurrentKeyboardFocusManager().getActiveWindow();
         List<Map<String, Object>> windows = new ArrayList<>();
         String activeHandle = null;
         for (Window window : Window.getWindows()) {
-            if (!window.isDisplayable() || !window.isShowing()) continue;
-            try {
-                Pointer pointer = Native.getComponentPointer(window);
-                long handle = Pointer.nativeValue(pointer);
-                if (handle == 0) continue;
-                String decimal = Long.toUnsignedString(handle);
-                Map<String, Object> item = new LinkedHashMap<>();
-                item.put("handle", decimal);
-                for (Project project : ProjectManager.getInstance().getOpenProjects()) {
-                    if (WindowManager.getInstance().getFrame(project) == window) {
-                        item.put("project", projectIdentity(project));
-                        break;
-                    }
+            String handle = nativeWindowHandle(window);
+            if (handle == null) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("handle", handle);
+            for (Project project : ProjectManager.getInstance().getOpenProjects()) {
+                if (WindowManager.getInstance().getFrame(project) == window) {
+                    item.put("project", projectIdentity(project));
+                    break;
                 }
-                windows.add(item);
-                if (window == active) activeHandle = decimal;
-            } catch (RuntimeException ignored) { }
+            }
+            windows.add(item);
+            if (window == active) activeHandle = handle;
         }
         result.put("activeWindowHandle", activeHandle);
         result.put("windows", windows);
         return result;
+    }
+
+    /** Returns the decimal HWND of a visible Swing window on Windows. */
+    static String nativeWindowHandle(Window window) {
+        if (window == null || !window.isDisplayable() || !window.isShowing() || !Platform.isWindows()) return null;
+        try {
+            long handle = Pointer.nativeValue(Native.getComponentPointer(window));
+            return handle == 0 ? null : Long.toUnsignedString(handle);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     static Map<String, Object> source(String instanceId, String connectionId, Object payload) {
@@ -142,7 +148,8 @@ final class BridgeCommands {
         return result;
     }
 
-    private static Map<String, Object> projectIdentity(Project project) {
+    /** Identifies a project consistently in bridge messages and command targets. */
+    static Map<String, Object> projectIdentity(Project project) {
         String basePath = Objects.toString(project.getBasePath(), "");
         return Map.of("projectId", projectId(basePath), "name", project.getName(), "basePath", basePath);
     }
@@ -754,8 +761,13 @@ final class BridgeCommands {
                 return;
             }
             // Invoke synchronously on the EDT so the state check and toggle stay idempotent.
-            ActionUtil.performActionDumbAwareWithCallbacks(action, AnActionEvent.createFromDataContext(ActionPlaces.UNKNOWN, null,
-                    dataId -> CommonDataKeys.PROJECT.is(dataId) ? project : null));
+            try {
+                FullScreenActionInvoker.perform(action, dataId -> CommonDataKeys.PROJECT.is(dataId) ? project : null);
+            } catch (RuntimeException e) {
+                BridgeLog.warn("Could not execute the IDEA full-screen action", e);
+                bridge.send("command.result", error("command.fullScreen", "COMMAND_EXECUTION_FAILED", e.getMessage()), id);
+                return;
+            }
         }
         bridge.send("command.result", result(true, "command.fullScreen",
                 Map.of("fullScreen", ideFrame.isInFullScreen(), "project", project.getName())), id);

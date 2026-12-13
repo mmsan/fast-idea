@@ -194,6 +194,12 @@ IDEA Swing 焦点变化、键盘输入或鼠标输入后发送。消息正文是
 
 `objectInfo` 是精简对象信息；需要实时读取时可以使用 `command.getObjectInfo`。需要实时读取输入能力时可以使用 `command.getInputable`，读取光标语法上下文时可以使用 `command.getContext`。
 
+### 3.5 IDEA `project.opened`
+
+项目启动活动就绪后，IDEA 在已认证连接上发送一次。`payload.project` 包含 `projectId`、`name` 和 `basePath`，`payload.startupFullScreenUntil` 是允许自动全屏的截止时间（Unix 毫秒）。IDEA 在 `bridge.hello` 后按发送队列容量送出仍有效的打开事件，FastJS 启动期间会暂存尚未交给订阅者的有效事件。
+
+`bridge.hello` 中的 `projectOpenedFullScreen` 能力表示 FastJS 应使用该事件。FastJS 将状态查询和全屏命令发给事件所属的连接及项目。关闭再打开项目会触发新的事件，焦点变化和重连不会重发已经发送的打开事件。旧版连接继续使用启动握手里的全屏标记。
+
 ## 四、快照 `payload` 字段
 
 ### 4.0 `payload.fullScreen`
@@ -206,7 +212,7 @@ IDEA Swing 焦点变化、键盘输入或鼠标输入后发送。消息正文是
 
 `command.isFullScreen` 会在目标项目窗口所在的 Swing UI 线程重新读取全屏状态，返回 `data.fullScreen`。状态暂不可用时返回错误，而不是把未知状态当作未全屏。
 
-`payload.editorOpenedAt` 是当前编辑器或活动文件首次成为当前编辑器的 Unix 毫秒时间戳。`bridge.hello.payload` 也包含这两个全屏判断字段以及 `activeProject`，总服务只在握手时执行一次自动全屏判断；打开时间超过 30 秒或缺少字段时跳过，避免 Socket 重连时覆盖用户手动调整的窗口大小。后续选中文件、光标和文档事件不会触发自动全屏。
+`payload.editorOpenedAt` 是当前编辑器或活动文件首次成为当前编辑器的 Unix 毫秒时间戳。旧版 FastJS 也可从 IDEA 进程的首次 `bridge.hello` 读取 `startupFullScreenUntil`、`fullScreen` 和活动项目，执行启动时的自动全屏。选中文件、光标和文档事件不会触发自动全屏。
 
 ### 4.1 `payload.focus`
 
@@ -289,6 +295,7 @@ IDEA Swing 焦点变化、键盘输入或鼠标输入后发送。消息正文是
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `ownsFocus` | boolean | 当前实际焦点是否属于此编辑器。 |
+| `windowHandle` | string，可选 | Windows 上当前编辑器所属可见顶层窗口的十进制 HWND。项目窗口在连接后创建或重开时，以当前快照为准。 |
 | `editable` | boolean | 编辑器不是只读查看器，并且底层文档可写。 |
 | `project` | object，可选 | 编辑器所属项目。 |
 | `file` | object，可选 | 当前打开文件。 |

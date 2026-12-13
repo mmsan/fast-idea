@@ -5,6 +5,8 @@ param(
     [switch]$PrepareOnly,
     [switch]$Resume,
     [switch]$ConfigureCredentials,
+    [switch]$JetBrainsOnly,
+    [string]$IdeaPackage,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [ValidateSet('JetBrains', 'VisualStudio', 'VSCode')][string[]]$ConfirmSubmitted = @(),
     [string]$VisualStudioRoot = (Join-Path (Split-Path $PSScriptRoot) 'fast-visual-studio'),
@@ -22,12 +24,16 @@ $codeLock = Join-Path $VSCodeRoot 'package-lock.json'
 $credentialPath = Join-Path $env:LOCALAPPDATA 'FastGoTo/marketplace-credentials.xml'
 
 if ($ConfigureCredentials) {
-    if ($Plan -or $PrepareOnly -or $Resume -or $Version -or $ConfirmSubmitted.Count) { throw '-ConfigureCredentials must be used alone.' }
-    $credentials = @{
-        JetBrains = Read-Host 'JetBrains Marketplace token' -AsSecureString
-        Microsoft = Read-Host 'Microsoft Marketplace PAT (mmsan, Marketplace Manage)' -AsSecureString
+    if ($Plan -or $PrepareOnly -or $Resume -or $Version -or $ConfirmSubmitted.Count -or $IdeaPackage) { throw 'Invalid options for -ConfigureCredentials.' }
+    $credentials = if ($JetBrainsOnly -and (Test-Path -LiteralPath $credentialPath)) {
+        Import-Clixml -LiteralPath $credentialPath
+    } else { @{} }
+    $credentials.JetBrains = Read-Host 'JetBrains Marketplace token' -AsSecureString
+    if (!$credentials.JetBrains.Length) { throw 'JetBrains token is required; nothing was saved.' }
+    if (!$JetBrainsOnly) {
+        $credentials.Microsoft = Read-Host 'Microsoft Marketplace PAT (mmsan, Marketplace Manage)' -AsSecureString
+        if (!$credentials.Microsoft.Length) { throw 'Microsoft token is required; nothing was saved.' }
     }
-    if (!$credentials.JetBrains.Length -or !$credentials.Microsoft.Length) { throw 'Both tokens are required; nothing was saved.' }
     New-Item -ItemType Directory -Path (Split-Path $credentialPath) -Force | Out-Null
     $credentials | Export-Clixml -LiteralPath $credentialPath
     Write-Host "Credentials encrypted for this Windows user: $credentialPath"
@@ -60,21 +66,11 @@ function Read-ZipText {
     } finally { $archive.Dispose() }
 }
 
-function Assert-Packages {
-    <# Checks the actual installable package identities and synchronized versions. #>
-    param([string]$IdeaZip, [string]$VsZip, [string]$CodeZip, [string]$ExpectedVersion)
-    [xml]$vs = Read-ZipText $VsZip 'extension.vsixmanifest'
-    if ($vs.PackageManifest.Metadata.Identity.Id -ne 'FastVisualStudioBridge.27861355-A640-4497-911A-EA99B558E93F' -or
-        $vs.PackageManifest.Metadata.Identity.Publisher -ne 'mmsan' -or $vs.PackageManifest.Metadata.Identity.Version -ne $ExpectedVersion) {
-        throw 'Visual Studio package identity/version mismatch.'
-    }
-    $code = (Read-ZipText $CodeZip 'extension/package.json') | ConvertFrom-Json
-    if ($code.name -ne 'scs' -or $code.publisher -ne 'mmsan' -or $code.version -ne $ExpectedVersion) {
-        throw 'VS Code package identity/version mismatch.'
-    }
+function Get-IdeaPackageVersion {
+    <# Reads the version of the expected plugin from its actual installable ZIP. #>
+    param([string]$IdeaZip)
     $outer = [IO.Compression.ZipFile]::OpenRead($IdeaZip)
     try {
-        $found = $false
         foreach ($entry in $outer.Entries | Where-Object FullName -Like '*.jar') {
             $memory = [IO.MemoryStream]::new()
             try {
@@ -87,13 +83,77 @@ function Assert-Packages {
                     if (!$descriptor) { continue }
                     $reader = [IO.StreamReader]::new($descriptor.Open())
                     try { [xml]$idea = $reader.ReadToEnd() } finally { $reader.Dispose() }
-                    if ($idea.'idea-plugin'.id -eq 'com.mirror.ideafocusbridge' -and $idea.'idea-plugin'.version -eq $ExpectedVersion) { $found = $true }
+                    if ($idea.'idea-plugin'.id -eq 'com.mirror.ideafocusbridge') { return [string]$idea.'idea-plugin'.version }
                 } finally { $jar.Dispose() }
             } finally { $memory.Dispose() }
         }
-        if (!$found) { throw 'IDEA package identity/version mismatch.' }
+        throw 'IDEA package identity was not found.'
     } finally { $outer.Dispose() }
 }
+
+function Assert-Packages {
+    <# Checks the actual installable package identities and synchronized versions. #>
+    param([string]$IdeaZip, [string]$VsZip, [string]$CodeZip, [string]$ExpectedVersion)
+    [xml]$vs = Read-ZipText $VsZip 'extension.vsixmanifest'
+    if ($vs.PackageManifest.Metadata.Identity.Id -ne 'FastVisualStudioBridge.27861355-A640-4497-911A-EA99B558E93F' -or
+        $vs.PackageManifest.Metadata.Identity.Publisher -ne 'mmsan' -or $vs.PackageManifest.Metadata.Identity.Version -ne $ExpectedVersion) {
+        throw 'Visual Studio package identity/version mismatch.'
+    }
+    $code = (Read-ZipText $CodeZip 'extension/package.json') | ConvertFrom-Json
+    if ($code.name -ne 'scs' -or $code.publisher -ne 'mmsan' -or $code.version -ne $ExpectedVersion) {
+        throw 'VS Code package identity/version mismatch.'
+    }
+    if ((Get-IdeaPackageVersion $IdeaZip) -ne $ExpectedVersion) { throw 'IDEA package version mismatch.' }
+}
+
+function Submit-IdeaPackage {
+    <# Uploads an installable ZIP to the existing JetBrains Marketplace entry. #>
+    param([string]$IdeaZip, [string]$Token)
+    $response = Invoke-RestMethod -Method Post -Uri 'https://plugins.jetbrains.com/api/updates/upload' -Headers @{ Authorization = "Bearer $Token" } -Form @{ pluginId = '35046'; file = Get-Item -LiteralPath $IdeaZip; channel = '' } -TimeoutSec 300
+    if (!$response) { throw 'JetBrains returned an empty response. Check the marketplace before resuming.' }
+    return $response
+}
+
+if ($JetBrainsOnly) {
+    if (!$IdeaPackage -or $Version -or $PrepareOnly -or $Resume -or $ConfirmSubmitted.Count) {
+        throw '-JetBrainsOnly requires -IdeaPackage with a verified ZIP. Only -Plan is optional.'
+    }
+    $artifact = Get-Item -LiteralPath $IdeaPackage
+    if ($artifact.PSIsContainer -or $artifact.Extension -ne '.zip') { throw 'Select the verified IDEA plugin ZIP.' }
+    $ideaVersion = Get-IdeaPackageVersion $artifact.FullName
+    if ($ideaVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid IDEA package version.' }
+    $packageHash = (Get-FileHash -LiteralPath $artifact.FullName -Algorithm SHA256).Hash
+    Write-Host "JetBrains Stable: $ideaVersion ($packageHash)"
+    if ($Plan) { exit 0 }
+
+    $jbToken = $env:JETBRAINS_MARKETPLACE_TOKEN
+    if (!$jbToken -and (Test-Path -LiteralPath $credentialPath)) {
+        $credentials = Import-Clixml -LiteralPath $credentialPath
+        if ($credentials.JetBrains) { $jbToken = [Net.NetworkCredential]::new('', $credentials.JetBrains).Password }
+    }
+    if (!$jbToken) { throw 'Run publish-marketplace.cmd -ConfigureCredentials -JetBrainsOnly before publishing.' }
+
+    New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null
+    $lock = [IO.File]::Open((Join-Path $releaseRoot 'release.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        $ideaState = Join-Path $releaseRoot "jetbrains-$ideaVersion.json"
+        if (Test-Path -LiteralPath $ideaState) {
+            $previous = Get-Content -LiteralPath $ideaState -Raw | ConvertFrom-Json
+            if ($previous.status -eq 'Submitted') { Write-Host 'This version was already submitted.'; exit 0 }
+            throw "Submission outcome is unknown. Check JetBrains Marketplace for $ideaVersion before retrying."
+        }
+        if ((Get-FileHash -LiteralPath $artifact.FullName -Algorithm SHA256).Hash -ne $packageHash) { throw 'IDEA package changed during preflight.' }
+        $entry = @{ version = $ideaVersion; artifact = $artifact.Name; sha256 = $packageHash; status = 'Uploading' }
+        $entry | ConvertTo-Json | Set-Content -LiteralPath $ideaState -Encoding utf8
+        $response = Submit-IdeaPackage $artifact.FullName $jbToken
+        $entry.status = 'Submitted'
+        $entry.updateId = $response.id
+        $entry | ConvertTo-Json | Set-Content -LiteralPath $ideaState -Encoding utf8
+        Write-Host "JetBrains accepted $ideaVersion. Marketplace validation or moderation may still be pending."
+        exit 0
+    } finally { $lock.Dispose() }
+}
+if ($IdeaPackage) { throw '-IdeaPackage requires -JetBrainsOnly.' }
 
 if ($Resume -and ($Version -or $PrepareOnly)) { throw '-Resume cannot be combined with -Version or -PrepareOnly.' }
 if ($ConfirmSubmitted.Count -and !$Resume) { throw '-ConfirmSubmitted requires -Resume.' }
@@ -134,8 +194,8 @@ if (!$PrepareOnly) {
     $msToken = $env:VS_MARKETPLACE_TOKEN
     if ((!$jbToken -or !$msToken) -and (Test-Path $credentialPath)) {
         $credentials = Import-Clixml -LiteralPath $credentialPath
-        if (!$jbToken) { $jbToken = [Net.NetworkCredential]::new('', $credentials.JetBrains).Password }
-        if (!$msToken) { $msToken = [Net.NetworkCredential]::new('', $credentials.Microsoft).Password }
+        if (!$jbToken -and $credentials.JetBrains) { $jbToken = [Net.NetworkCredential]::new('', $credentials.JetBrains).Password }
+        if (!$msToken -and $credentials.Microsoft) { $msToken = [Net.NetworkCredential]::new('', $credentials.Microsoft).Password }
     }
     $needed = if ($Resume) { @($release.uploads | Where-Object { $_.status -ne 'Submitted' -and $_.platform -notin $ConfirmSubmitted } | ForEach-Object platform) } else { @('JetBrains', 'VisualStudio', 'VSCode') }
     if ('JetBrains' -in $needed -and !$jbToken) { throw 'Run -ConfigureCredentials or set JETBRAINS_MARKETPLACE_TOKEN before publishing; -PrepareOnly builds without uploading.' }
@@ -246,8 +306,7 @@ try {
         Write-Host "Submitting $($upload.platform) $($release.version)..."
         switch ($upload.platform) {
             'JetBrains' {
-                $response = Invoke-RestMethod -Method Post -Uri 'https://plugins.jetbrains.com/api/updates/upload' -Headers @{ Authorization = "Bearer $jbToken" } -Form @{ pluginId = '35046'; file = Get-Item $artifact; channel = '' } -TimeoutSec 300
-                if (!$response) { throw 'JetBrains returned an empty response. Check the marketplace before resuming.' }
+                Submit-IdeaPackage $artifact $jbToken | Out-Null
             }
             'VisualStudio' {
                 # VsixPublisher only accepts PATs via its argument or its own saved login.
