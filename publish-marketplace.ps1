@@ -4,6 +4,8 @@ param(
     [switch]$Plan,
     [switch]$PrepareOnly,
     [switch]$Resume,
+    [switch]$VerifyMicrosoftTrust,
+    [switch]$MicrosoftPat,
     [switch]$ConfigureCredentials,
     [switch]$JetBrainsOnly,
     [string]$IdeaPackage,
@@ -22,9 +24,11 @@ $vsAssembly = Join-Path $VisualStudioRoot 'FastVisualStudioBridge/AssemblyInfo.c
 $codePackage = Join-Path $VSCodeRoot 'package.json'
 $codeLock = Join-Path $VSCodeRoot 'package-lock.json'
 $credentialPath = Join-Path $env:LOCALAPPDATA 'FastGoTo/marketplace-credentials.xml'
+$marketplaceRepo = 'mmsan/fast-idea'
+$marketplaceWorkflow = 'publish-microsoft-marketplace.yml'
 
 if ($ConfigureCredentials) {
-    if ($Plan -or $PrepareOnly -or $Resume -or $Version -or $ConfirmSubmitted.Count -or $IdeaPackage) { throw 'Invalid options for -ConfigureCredentials.' }
+    if ($Plan -or $PrepareOnly -or $Resume -or $VerifyMicrosoftTrust -or $MicrosoftPat -or $Version -or $ConfirmSubmitted.Count -or $IdeaPackage) { throw 'Invalid options for -ConfigureCredentials.' }
     $credentials = if ($JetBrainsOnly -and (Test-Path -LiteralPath $credentialPath)) {
         Import-Clixml -LiteralPath $credentialPath
     } else { @{} }
@@ -114,8 +118,73 @@ function Submit-IdeaPackage {
     return $response
 }
 
+function Get-MicrosoftStagingDraft {
+    <# Stages only the verified Microsoft package files in a nonpublic GitHub release draft. #>
+    param([string]$Gh, $Release)
+    $tag = "marketplace-staging-$($Release.version)"
+    $names = @('FastVisualStudioBridge.vsix', "scs-$($Release.version).vsix", 'overview.md', 'vs-publish.json')
+    $hashes = [ordered]@{}
+    foreach ($name in $names) {
+        $releaseFiles = @($Release.files | Where-Object name -CEQ $name)
+        if ($releaseFiles.Count -ne 1) { throw "Expected one verified release file named $name." }
+        $hashes[$name] = $releaseFiles[0].sha256
+    }
+
+    $view = @('release', 'view', $tag, '--repo', $marketplaceRepo, '--json', 'isDraft,databaseId,assets')
+    $draftJson = & $Gh @view 2>$null
+    if ($LASTEXITCODE) {
+        $files = @($names | ForEach-Object { Join-Path $Release.directory $_ })
+        Invoke-ReleaseCommand $Gh (@('release', 'create', $tag, '--repo', $marketplaceRepo, '--draft', '--target', 'master',
+            '--title', "Marketplace package staging $($Release.version)", '--notes', 'Draft for transferring the verified Microsoft Marketplace installation packages to GitHub Actions.') + $files) | Out-Host
+        $draftJson = & $Gh @view
+        if ($LASTEXITCODE) { throw 'Could not read the Microsoft Marketplace staging draft.' }
+    }
+    $draft = $draftJson | ConvertFrom-Json
+    if (!$draft.isDraft -or !$draft.databaseId) { throw "Expected a draft GitHub release at $tag." }
+    foreach ($name in $names) {
+        $asset = @($draft.assets | Where-Object name -CEQ $name)
+        if (!$asset.Count) {
+            Invoke-ReleaseCommand $Gh @('release', 'upload', $tag, (Join-Path $Release.directory $name), '--repo', $marketplaceRepo) | Out-Host
+            continue
+        }
+        if ($asset.Count -ne 1 -or ($asset[0].digest -and $asset[0].digest -ine "sha256:$($hashes[$name])")) {
+            throw "GitHub draft asset does not match the verified release: $name."
+        }
+    }
+    return [pscustomobject]@{ id = $draft.databaseId; tag = $tag; hashes = $hashes }
+}
+
+function Invoke-MicrosoftTrustedPublishing {
+    <# Dispatches exactly one Marketplace operation and waits for its GitHub Actions receipt. #>
+    param([string]$Gh, [string]$Platform, $Release, $Draft, $Upload)
+    $request = @{
+        ref = 'master'
+        return_run_details = $true
+        inputs = @{
+            platform = $Platform
+            version = $Release.version
+            'draft-id' = [string]$Draft.id
+            hashes = ($Draft.hashes | ConvertTo-Json -Compress)
+        }
+    } | ConvertTo-Json -Depth 4 -Compress
+    $responseJson = $request | & $Gh api --method POST "repos/$marketplaceRepo/actions/workflows/$marketplaceWorkflow/dispatches" --input -
+    if ($LASTEXITCODE) { throw "GitHub could not dispatch $Platform. Check workflow runs before retrying." }
+    $run = $responseJson | ConvertFrom-Json
+    if (!$run.workflow_run_id) { throw "GitHub did not return a workflow run ID for $Platform. Check workflow runs before retrying." }
+    if ($Upload) {
+        $Upload | Add-Member -NotePropertyName workflowRunId -NotePropertyValue $run.workflow_run_id -Force
+        Save-ReleaseState
+    }
+    Write-Host "GitHub Actions: https://github.com/$marketplaceRepo/actions/runs/$($run.workflow_run_id)"
+    & $Gh run watch "$($run.workflow_run_id)" --repo $marketplaceRepo --interval 5 --exit-status
+    if ($LASTEXITCODE) {
+        & $Gh run view "$($run.workflow_run_id)" --repo $marketplaceRepo --log-failed
+        throw "GitHub Actions did not confirm $Platform. Check the run and Marketplace before retrying."
+    }
+}
+
 if ($JetBrainsOnly) {
-    if (!$IdeaPackage -or $Version -or $PrepareOnly -or $Resume -or $ConfirmSubmitted.Count) {
+    if (!$IdeaPackage -or $Version -or $PrepareOnly -or $Resume -or $VerifyMicrosoftTrust -or $MicrosoftPat -or $ConfirmSubmitted.Count) {
         throw '-JetBrainsOnly requires -IdeaPackage with a verified ZIP. Only -Plan is optional.'
     }
     $artifact = Get-Item -LiteralPath $IdeaPackage
@@ -157,6 +226,9 @@ if ($IdeaPackage) { throw '-IdeaPackage requires -JetBrainsOnly.' }
 
 if ($Resume -and ($Version -or $PrepareOnly)) { throw '-Resume cannot be combined with -Version or -PrepareOnly.' }
 if ($ConfirmSubmitted.Count -and !$Resume) { throw '-ConfirmSubmitted requires -Resume.' }
+if ($VerifyMicrosoftTrust -and (!$Resume -or $ConfirmSubmitted.Count -or $MicrosoftPat)) {
+    throw '-VerifyMicrosoftTrust requires -Resume and cannot be combined with confirmations or -MicrosoftPat.'
+}
 
 $originals = @{}
 foreach ($file in @($ideaProperties, $vsManifest, $vsAssembly, $codePackage, $codeLock)) {
@@ -181,6 +253,7 @@ if ($Resume) {
 }
 Write-Host "Current: IDEA=$($versions[0]), Visual Studio=$($versions[1]), VS Code=$($versions[2])"
 Write-Host "Release: $nextVersion; order: JetBrains -> Visual Studio -> VS Code"
+Write-Host "Microsoft authentication: $(if ($MicrosoftPat) { 'PAT' } else { 'GitHub trusted publishing' })"
 if ($Plan) {
     Write-Host 'Plan only: no versions changed, packages built, or uploads performed.'
     if ($Resume) { $release.uploads | Format-Table platform, status }
@@ -189,18 +262,27 @@ if ($Plan) {
 
 $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
 $vsixPublisher = $null
+$gh = $null
 if (!$PrepareOnly) {
+    $needed = if ($VerifyMicrosoftTrust) { @() } elseif ($Resume) { @($release.uploads | Where-Object { $_.status -ne 'Submitted' -and $_.platform -notin $ConfirmSubmitted } | ForEach-Object platform) } else { @('JetBrains', 'VisualStudio', 'VSCode') }
+    $needsMicrosoft = 'VisualStudio' -in $needed -or 'VSCode' -in $needed
     $jbToken = $env:JETBRAINS_MARKETPLACE_TOKEN
-    $msToken = $env:VS_MARKETPLACE_TOKEN
-    if ((!$jbToken -or !$msToken) -and (Test-Path $credentialPath)) {
+    $msToken = if ($env:VS_MARKETPLACE_TOKEN) { $env:VS_MARKETPLACE_TOKEN } else { $env:VSCE_PAT }
+    if ((('JetBrains' -in $needed -and !$jbToken) -or ($MicrosoftPat -and $needsMicrosoft -and !$msToken)) -and (Test-Path $credentialPath)) {
         $credentials = Import-Clixml -LiteralPath $credentialPath
         if (!$jbToken -and $credentials.JetBrains) { $jbToken = [Net.NetworkCredential]::new('', $credentials.JetBrains).Password }
         if (!$msToken -and $credentials.Microsoft) { $msToken = [Net.NetworkCredential]::new('', $credentials.Microsoft).Password }
     }
-    $needed = if ($Resume) { @($release.uploads | Where-Object { $_.status -ne 'Submitted' -and $_.platform -notin $ConfirmSubmitted } | ForEach-Object platform) } else { @('JetBrains', 'VisualStudio', 'VSCode') }
     if ('JetBrains' -in $needed -and !$jbToken) { throw 'Run -ConfigureCredentials or set JETBRAINS_MARKETPLACE_TOKEN before publishing; -PrepareOnly builds without uploading.' }
-    if (('VisualStudio' -in $needed -or 'VSCode' -in $needed) -and !$msToken) { throw 'Run -ConfigureCredentials or set VS_MARKETPLACE_TOKEN before publishing; -PrepareOnly builds without uploading.' }
-    if ('VisualStudio' -in $needed) {
+    if ($MicrosoftPat -and $needsMicrosoft -and !$msToken) { throw 'Set VS_MARKETPLACE_TOKEN or VSCE_PAT, or run -ConfigureCredentials before using -MicrosoftPat.' }
+    if (!$MicrosoftPat -and ($VerifyMicrosoftTrust -or $needsMicrosoft)) {
+        $gh = (Get-Command gh.exe -ErrorAction Stop).Source
+        $workflowState = & $gh api "repos/$marketplaceRepo/actions/workflows/$marketplaceWorkflow" --jq '.state'
+        if ($LASTEXITCODE -or $workflowState -ne 'active') {
+            throw 'Sign in with gh auth login and ensure the Microsoft trusted publishing workflow is active.'
+        }
+    }
+    if ($MicrosoftPat -and 'VisualStudio' -in $needed) {
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
         if (Test-Path $vswhere) { $vsixPublisher = & $vswhere -latest -products * -find 'VSSDK/VisualStudioIntegration/Tools/Bin/VsixPublisher.exe' | Select-Object -First 1 }
         if (!$vsixPublisher) {
@@ -292,6 +374,12 @@ try {
         if ((Get-FileHash (Join-Path $release.directory $file.name) -Algorithm SHA256).Hash -ne $file.sha256) { throw "Release file changed: $($file.name). Refusing to upload." }
     }
     if ($PrepareOnly) { Write-Host "Packages verified and saved. Publish with: .\publish-marketplace.cmd -Resume"; exit 0 }
+    if ($VerifyMicrosoftTrust) {
+        $draft = Get-MicrosoftStagingDraft $gh $release
+        Invoke-MicrosoftTrustedPublishing $gh 'Verify' $release $draft $null
+        exit 0
+    }
+    $draft = $null
     foreach ($upload in $release.uploads) {
         if ($upload.platform -in $ConfirmSubmitted) {
             if ($upload.status -ne 'Uploading') { throw '-ConfirmSubmitted is only valid for an interrupted upload with unknown outcome.' }
@@ -300,6 +388,7 @@ try {
         }
         if ($upload.status -eq 'Submitted') { continue }
         if ($upload.status -eq 'Uploading') { throw "$($upload.platform) outcome is unknown. Check the marketplace first. If accepted, use -Resume -ConfirmSubmitted $($upload.platform); otherwise set its journal status to Pending and resume." }
+        if ($gh -and $upload.platform -ne 'JetBrains' -and !$draft) { $draft = Get-MicrosoftStagingDraft $gh $release }
         $artifact = Join-Path $release.directory $upload.artifact
         $upload.status = 'Uploading'
         Save-ReleaseState
@@ -309,6 +398,10 @@ try {
                 Submit-IdeaPackage $artifact $jbToken | Out-Null
             }
             'VisualStudio' {
+                if ($gh) {
+                    Invoke-MicrosoftTrustedPublishing $gh $upload.platform $release $draft $upload
+                    break
+                }
                 # VsixPublisher only accepts PATs via its argument or its own saved login.
                 $output = & $vsixPublisher publish -payload $artifact -publishManifest (Join-Path $release.directory 'vs-publish.json') -personalAccessToken $msToken 2>&1
                 $publishExit = $LASTEXITCODE
@@ -316,6 +409,10 @@ try {
                 if ($publishExit -ne 0) { throw "VsixPublisher failed (exit $publishExit). Check the marketplace before resuming." }
             }
             'VSCode' {
+                if ($gh) {
+                    Invoke-MicrosoftTrustedPublishing $gh $upload.platform $release $draft $upload
+                    break
+                }
                 $previousPat = $env:VSCE_PAT
                 Push-Location $VSCodeRoot
                 try {

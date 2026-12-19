@@ -4,22 +4,18 @@
 
 ## 第一次配置
 
-准备两个发布凭据:
+默认发布使用 JetBrains Marketplace Token 和 GitHub CLI 登录。
 
-- JetBrains: 在 [My Tokens](https://plugins.jetbrains.com/author/me/tokens) 创建 Marketplace Token. 对应插件为 `35046` / `com.mirror.ideafocusbridge`. 首次手动上传已完成, 后续使用官方上传 API 更新.
-- Microsoft: 使用具有 `mmsan` 发布者权限的账号创建 Azure DevOps PAT, 选择 **Marketplace > Manage** 权限. 同一个 PAT 用于 Visual Studio 和 VS Code. [官方凭据说明](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#get-a-personal-access-token).
+- JetBrains 插件 ID 为 `35046` / `com.mirror.ideafocusbridge`。从 [My Tokens](https://plugins.jetbrains.com/author/me/tokens) 获取 Marketplace Token
+- Microsoft 使用 `mmsan/fast-idea` 的 `publish-microsoft-marketplace.yml` 和 `microsoft-marketplace` 环境。GitHub 环境只允许 `master` 分支部署。发布者 `mmsan` 的 Trusted Publishing 策略需要匹配仓库、工作流文件名、环境名。使用有仓库写入权限的账号运行 `gh auth login`。参见 [Microsoft 可信发布文档](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing)
 
-在本机终端运行一次, 按提示粘贴 Token, 输入不回显:
+在本机终端配置 JetBrains Token，输入不回显。
 
 ```bat
-publish-marketplace.cmd -ConfigureCredentials
+publish-marketplace.cmd -ConfigureCredentials -JetBrainsOnly
 ```
 
-凭据通过 Windows DPAPI 加密保存到 `%LOCALAPPDATA%\FastGoTo\marketplace-credentials.xml`, 只能由同一 Windows 用户在本机解密, 不进入 Git. 更新或更换 Token 时重新执行此命令. 自动化环境也可直接设置 `JETBRAINS_MARKETPLACE_TOKEN` 和 `VS_MARKETPLACE_TOKEN`, 环境变量优先.
-
-不要把 Token 写进脚本、Git 或命令参数. Visual Studio 官方 `VsixPublisher` 在内部调用时仍通过进程参数接收 PAT; 脚本不打印该参数并对输出脱敏, 但同机有权限查看进程的程序仍可能读到它.
-
-Microsoft 官方已公告全球 PAT 将于 **2026-12-01** 退役. 当前本地流程采用官方 PAT 发布方式; 退役前需迁移 Microsoft Entra 身份认证, 不能假定当前凭据永久可用.
+凭据通过 Windows DPAPI 加密保存到 `%LOCALAPPDATA%\FastGoTo\marketplace-credentials.xml`，由同一 Windows 用户在本机使用。自动化环境可设置 `JETBRAINS_MARKETPLACE_TOKEN`。Microsoft 工作流向商店换取短期凭据。
 
 ## 日常发布
 
@@ -33,7 +29,8 @@ publish-marketplace.cmd
 2. 同步 IDEA `gradle.properties`、VS manifest/AssemblyInfo、VS Code package/package-lock 的根版本.
 3. 构建 IDEA 并运行结构及完整 Plugin Verifier, 构建 VS 官方渠道 VSIX, 检查 VS Code 语法/依赖并打包.
 4. 从实际 ZIP/VSIX 校验稳定插件 ID、发布者及一致版本. 三个包全部成功后才上传.
-5. 将安装包和 VS 商店 README 快照保存在 `.marketplace-release/<版本>/`, 记录 SHA-256. 按 JetBrains → Visual Studio → VS Code 顺序提交现有条目的新版本.
+5. 将安装包和 VS 商店 README 快照保存在 `.marketplace-release/<版本>/`，记录 SHA-256。按 JetBrains → Visual Studio → VS Code 顺序提交现有条目的新版本
+6. Microsoft 安装包和发布清单暂存在同版本的未公开 GitHub Release 草稿中。GitHub Actions 下载后再次核对哈希和包身份，使用官方发布工具提交，并将运行编号写回本地发布记录
 
 不卸载或重建商店条目, 不安装本机插件, 不更改本地更新源, 不自动提交 Git. 构建失败时恢复原始版本文件; 开始上传后保留版本和安装包用于续传. 成功提示表示商店接受上传, 不代表平台校验或人工审核已经完成.
 
@@ -51,7 +48,15 @@ publish-marketplace.cmd -PrepareOnly
 
 rem 使用已经准备好的安装包续传, 不重新构建或提升版本
 publish-marketplace.cmd -Resume
+
+rem 使用已生成的包验证 GitHub 与 Microsoft 授权，不上传到商店
+publish-marketplace.cmd -Resume -VerifyMicrosoftTrust
+
+rem 临时改用旧 PAT 路径，适用于仍有有效凭据的情况
+publish-marketplace.cmd -MicrosoftPat
 ```
+
+旧路径读取 `VS_MARKETPLACE_TOKEN`、`VSCE_PAT` 或完整 `-ConfigureCredentials` 保存的 Microsoft 凭据。Visual Studio 的旧版发布器通过进程参数接收 PAT。Microsoft 公告的全局 PAT 退役日期为 2027 年 1 月 27 日。参见 [Microsoft 发布文档](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-an-extension-using-personal-access-tokens-not-recommended)。
 
 上传进度在 `.marketplace-release/latest.json`, 已确认提交成功的平台会跳过. 续传前重新校验全部文件哈希, 文件变化即停止. 不要将该目录加入 Git, 也不要在发布完成前删除它. 有未完成发布时, 新发布会被阻止.
 
