@@ -1,0 +1,136 @@
+name: Publish Microsoft Marketplace
+run-name: Marketplace ${{ inputs.platform }} ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        type: choice
+        options: [VisualStudio, VSCode, Verify]
+        required: true
+      version:
+        type: string
+        required: true
+      draft-id:
+        type: string
+        required: true
+      hashes:
+        type: string
+        required: true
+
+concurrency:
+  group: microsoft-marketplace
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'mmsan/fast-idea' && github.ref == 'refs/heads/master'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    environment: microsoft-marketplace
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      MARKETPLACE_PLATFORM: ${{ inputs.platform }}
+      MARKETPLACE_VERSION: ${{ inputs.version }}
+
+    steps:
+      - name: Verify the staged installation packages
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARKETPLACE_DRAFT_ID: ${{ inputs.draft-id }}
+          MARKETPLACE_HASHES: ${{ inputs.hashes }}
+        run: |
+          $version = $env:MARKETPLACE_VERSION
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$' -or $env:MARKETPLACE_DRAFT_ID -cnotmatch '^\d+$') {
+              throw 'Invalid version or draft ID.'
+          }
+          $repository = "repos/$env:GITHUB_REPOSITORY"
+          $release = gh api "$repository/releases/$env:MARKETPLACE_DRAFT_ID" | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$release.draft -or $release.tag_name -cne "marketplace-staging-$version") {
+              throw 'The release must be the matching GitHub staging draft.'
+          }
+          $hashes = $env:MARKETPLACE_HASHES | ConvertFrom-Json -AsHashtable
+          $directory = Join-Path $env:RUNNER_TEMP 'marketplace-packages'
+          New-Item -ItemType Directory -Path $directory | Out-Null
+          foreach ($name in @('FastVisualStudioBridge.vsix', "scs-$version.vsix", 'overview.md', 'vs-publish.json')) {
+              $asset = @($release.assets | Where-Object name -CEQ $name)
+              $expected = $hashes[$name]
+              if ($asset.Count -ne 1 -or $expected -cnotmatch '^[0-9A-Fa-f]{64}$') { throw "Missing staged asset or hash: $name" }
+              $path = Join-Path $directory $name
+              gh api "$repository/releases/assets/$($asset[0].id)" -H 'Accept: application/octet-stream' > $path
+              if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $expected) {
+                  throw "Staged asset hash mismatch: $name"
+              }
+          }
+
+          $vs = [IO.Compression.ZipFile]::OpenRead((Join-Path $directory 'FastVisualStudioBridge.vsix'))
+          $code = [IO.Compression.ZipFile]::OpenRead((Join-Path $directory "scs-$version.vsix"))
+          try {
+              $reader = [IO.StreamReader]::new($vs.GetEntry('extension.vsixmanifest').Open())
+              try { $vsIdentity = ([xml]$reader.ReadToEnd()).PackageManifest.Metadata.Identity } finally { $reader.Dispose() }
+              $reader = [IO.StreamReader]::new($code.GetEntry('extension/package.json').Open())
+              try { $codeIdentity = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+          } finally {
+              $vs.Dispose()
+              $code.Dispose()
+          }
+          $manifest = Get-Content (Join-Path $directory 'vs-publish.json') -Raw | ConvertFrom-Json
+          if ($vsIdentity.Id -cne 'FastVisualStudioBridge.27861355-A640-4497-911A-EA99B558E93F' -or
+              $vsIdentity.Publisher -cne 'mmsan' -or $vsIdentity.Version -cne $version -or
+              $codeIdentity.name -cne 'scs' -or $codeIdentity.publisher -cne 'mmsan' -or $codeIdentity.version -cne $version -or
+              $manifest.publisher -cne 'mmsan' -or $manifest.identity.internalName -cne 'FastVisualStudioBridge' -or
+              $manifest.overview -cne 'overview.md' -or $manifest.private -ne $false -or $manifest.assetFiles) {
+              throw 'Unexpected extension identity or publishing manifest.'
+          }
+
+      - name: Prepare the official Visual Studio publisher
+        if: inputs.platform != 'VSCode'
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $sdkVersion = '18.13.1091'
+          $archive = Join-Path $env:RUNNER_TEMP 'vssdk-buildtools.zip'
+          $sdk = Join-Path $env:RUNNER_TEMP 'vssdk-buildtools'
+          $source = "https://api.nuget.org/v3-flatcontainer/microsoft.vssdk.buildtools/$sdkVersion/microsoft.vssdk.buildtools.$sdkVersion.nupkg"
+          Invoke-WebRequest -Uri $source -OutFile $archive -TimeoutSec 60
+          Expand-Archive -LiteralPath $archive -DestinationPath $sdk
+          $publisher = Join-Path $sdk 'tools/vssdk/bin/VsixPublisher.exe'
+          if (!(Test-Path -LiteralPath $publisher)) { throw 'VsixPublisher.exe was not found in the SDK.' }
+          "MARKETPLACE_VSIX_PUBLISHER=$publisher" >> $env:GITHUB_ENV
+
+      - name: Verify Marketplace authorization without publishing
+        if: inputs.platform == 'Verify'
+        shell: pwsh
+        run: |
+          $helpText = & $env:MARKETPLACE_VSIX_PUBLISHER publish -help 2>&1 | Out-String
+          if ($helpText -notmatch '-oidc\b') { throw 'VsixPublisher does not advertise the OIDC publishing option.' }
+          npm exec --yes --package @vscode/vsce@4.0.0 -- vsce --version
+          if ($LASTEXITCODE) { throw 'The VS Code publisher could not start.' }
+          $requestUrl = "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=marketplace.visualstudio.com"
+          $identity = Invoke-RestMethod -Uri $requestUrl -Headers @{ Authorization = "Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" } -TimeoutSec 30
+          if (!$identity.value) { throw 'GitHub did not issue the OIDC token.' }
+          $authorization = Invoke-RestMethod -Method Post -Uri 'https://marketplace.visualstudio.com/_apis/gallery/token?api-version=7.2-preview.1' `
+              -Headers @{ Authorization = "FederatedToken $($identity.value)" } -ContentType 'application/json' -Body '{"publisherName":"mmsan"}' -TimeoutSec 30
+          if (!$authorization.credential) { throw 'Microsoft Marketplace did not issue the publishing credential.' }
+          Write-Host 'Microsoft Marketplace accepted the GitHub trusted publishing identity.'
+
+      - name: Publish the Visual Studio package
+        if: inputs.platform == 'VisualStudio'
+        shell: pwsh
+        working-directory: ${{ runner.temp }}/marketplace-packages
+        run: |
+          & $env:MARKETPLACE_VSIX_PUBLISHER publish -payload FastVisualStudioBridge.vsix -publishManifest vs-publish.json -oidc
+          if ($LASTEXITCODE) { throw "VsixPublisher failed with exit code $LASTEXITCODE." }
+
+      - name: Publish the VS Code package
+        if: inputs.platform == 'VSCode'
+        shell: pwsh
+        working-directory: ${{ runner.temp }}/marketplace-packages
+        run: |
+          npm exec --yes --package @vscode/vsce@4.0.0 -- vsce publish --oidc --packagePath "scs-$env:MARKETPLACE_VERSION.vsix"
+          if ($LASTEXITCODE) { throw "vsce failed with exit code $LASTEXITCODE." }
